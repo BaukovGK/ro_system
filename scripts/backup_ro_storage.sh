@@ -22,9 +22,15 @@ elif [[ -f "${REPO_DIR}/.env" ]]; then
 fi
 
 mkdir -p "${BACKUP_ROOT}"
+trap 'rm -rf "${BACKUP_ROOT}/influx_${TS}"' EXIT
 
 echo "[$(date -Is)] 1/3 Создание горячего снимка InfluxDB 2.x..."
-docker exec ro_influxdb influx backup "${DEST_INFLUX}" --token "${INFLUXDB_ADMIN_TOKEN}"
+if ! docker exec ro_influxdb influx backup "${DEST_INFLUX}" --token "${INFLUXDB_ADMIN_TOKEN}"; then
+    echo "[$(date -Is)] Повторная попытка снимка через 10 с (ожидание открытия TSM-шарда)..."
+    rm -rf "${BACKUP_ROOT}/influx_${TS}"
+    sleep 10
+    docker exec ro_influxdb influx backup "${DEST_INFLUX}" --token "${INFLUXDB_ADMIN_TOKEN}"
+fi
 
 echo "[$(date -Is)] 2/3 Упаковка снимка InfluxDB и базы retained-сообщений Mosquitto..."
 tar -czf "${DEST_HOST}" \
