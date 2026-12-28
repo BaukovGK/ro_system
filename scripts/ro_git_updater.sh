@@ -308,9 +308,12 @@ build_firmware_from_git() {
     fi
 }
 
-update_server_repo
+OVERALL_RC=0
+update_server_repo || OVERALL_RC=1
 
 if [[ "${FIRMWARE_UPDATE_MODE}" == "build" ]]; then
-    build_firmware_from_git "${PLC_GITHUB_REPO}" "${PLC_GIT_BRANCH}" "${PLC_IDF_TARGET}" "plc_esp32s3" "${PLC_TARGET_BIN}"
-    build_firmware_from_git "${HMI_GITHUB_REPO}" "${HMI_GIT_BRANCH}" "${HMI_IDF_TARGET}" "hmi_esp32p4" "${HMI_TARGET_BIN}"
+    build_firmware_from_git "${PLC_GITHUB_REPO}" "${PLC_GIT_BRANCH}" "${PLC_IDF_TARGET}" "plc_esp32s3" "${PLC_TARGET_BIN}" || OVERALL_RC=1
+    build_firmware_from_git "${HMI_GITHUB_REPO}" "${HMI_GIT_BRANCH}" "${HMI_IDF_TARGET}" "hmi_esp32p4" "${HMI_TARGET_BIN}" || OVERALL_RC=1
 fi
+
+exit "${OVERALL_RC}"
