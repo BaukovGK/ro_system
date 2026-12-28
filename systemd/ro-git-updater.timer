@@ -1,11 +1,11 @@
 [Unit]
-Description=Periodic RO_system Git Auto-Updater (every 10 minutes)
+Description=Periodic RO_system Git Auto-Updater (every 5 minutes)
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=10min
+OnBootSec=90s
+OnUnitActiveSec=5min
 Persistent=true
-RandomizedDelaySec=15
+RandomizedDelaySec=10
 
 [Install]
 WantedBy=timers.target

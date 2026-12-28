@@ -154,27 +154,31 @@ deploy_one() {
         return 1
     fi
 
-    local st_json allowed state block_reason cur_ver staged_ver
+    local st_json allowed state block_reason cur_ver cur_bdate staged_ver staged_bdate
     st_json="$(curl -fsS --connect-timeout 3 "${CURL_AUTH[@]}" "http://${resolved}/api/v1/ota/status")"
     allowed="$(echo "${st_json}" | jq -r 'if has("allowed") then (.allowed | tostring) else "true" end')"
     state="$(echo "${st_json}" | jq -r '.state // "idle"')"
     block_reason="$(echo "${st_json}" | jq -r '.block_reason // empty')"
     cur_ver="$(echo "${st_json}" | jq -r '.version // "?"')"
+    cur_bdate="$(echo "${st_json}" | jq -r '.build_date // ""')"
     staged_ver="$(jq -r --arg k "${comp_key}" '.[$k].app_version // empty' "${OTA_DIR}/versions.json" 2>/dev/null || true)"
+    staged_bdate="$(jq -r --arg k "${comp_key}" '.[$k].build_date // empty' "${OTA_DIR}/versions.json" 2>/dev/null || true)"
 
     if [[ "${state}" != "idle" && "${state}" != "error" ]]; then
         echo "[${label}] OTA уже выполняется (state=${state}) — пропуск."
         return 0
     fi
 
-    if [[ "${allowed}" != "true" ]]; then
-        echo "[${label}] OTA заблокировано защитой установки: ${block_reason:-установка в работе}"
-        [[ "${IF_IDLE}" -eq 1 ]] && return 0 || return 1
+    if [[ "${IF_IDLE}" -eq 1 && -n "${staged_ver}" && "${cur_ver}" == "${staged_ver}" ]]; then
+        if [[ -z "${staged_bdate}" || -z "${cur_bdate}" || "${cur_bdate}" == "${staged_bdate}" ]]; then
+            echo "[${label}] На плате уже актуальная прошивка main (${cur_ver}) — обновление не требуется."
+            return 0
+        fi
     fi
 
-    if [[ "${IF_IDLE}" -eq 1 && -n "${staged_ver}" && "${cur_ver}" == "${staged_ver}" ]]; then
-        echo "[${label}] На плате уже запущена версия ${cur_ver} — обновление не требуется."
-        return 0
+    if [[ "${allowed}" != "true" ]]; then
+        echo "[${label}] OTA отложено защитой установки: ${block_reason:-установка в работе}"
+        [[ "${IF_IDLE}" -eq 1 ]] && return 0 || return 1
     fi
 
     local pull_url="${OTA_BASE_URL}/${bin_name}"
@@ -183,11 +187,19 @@ deploy_one() {
     case "${METHOD}" in
         pull)
             local resp
-            resp="$(curl -fsS --connect-timeout 5 "${CURL_AUTH[@]}" \
+            if resp="$(curl -fsS --connect-timeout 5 "${CURL_AUTH[@]}" \
                 -X POST "http://${resolved}/api/v1/ota/pull" \
                 -H "Content-Type: application/json" \
-                -d "{\"url\":\"${pull_url}\"}")"
-            echo "  Ответ старта HTTP Pull: ${resp}"
+                -d "{\"url\":\"${pull_url}\"}" 2>/dev/null)"; then
+                echo "  Ответ старта HTTP Pull: ${resp}"
+            else
+                echo "  HTTP Pull отклонён — автоматический переход на прямую заливку HTTP Upload..."
+                resp="$(curl -fsS --connect-timeout 10 --max-time 120 "${CURL_AUTH[@]}" \
+                    -X POST "http://${resolved}/api/v1/ota/upload" \
+                    -H "Content-Type: application/octet-stream" \
+                    --data-binary "@${bin_path}")"
+                echo "  Ответ HTTP Upload: ${resp}"
+            fi
             ;;
         upload)
             local resp

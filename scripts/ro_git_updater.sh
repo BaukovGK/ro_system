@@ -39,10 +39,10 @@ fi
 SERVER_GIT_BRANCH="${SERVER_GIT_BRANCH:-main}"
 FIRMWARE_UPDATE_MODE="${FIRMWARE_UPDATE_MODE:-build}"
 BUILD_JOBS="${BUILD_JOBS:-4}"
-AUTO_PUSH_OTA="${AUTO_PUSH_OTA:-0}"
+AUTO_PUSH_OTA="${AUTO_PUSH_OTA:-1}"
 
 PLC_GITHUB_REPO="${PLC_GITHUB_REPO:-BaukovGK/esp32s3_main_controller}"
-PLC_GIT_BRANCH="${PLC_GIT_BRANCH:-dev}"
+PLC_GIT_BRANCH="${PLC_GIT_BRANCH:-main}"
 PLC_IDF_TARGET="${PLC_IDF_TARGET:-esp32s3}"
 PLC_TARGET_BIN="${PLC_TARGET_BIN:-basic.bin}"
 
@@ -169,7 +169,9 @@ if app_magic != 0xABCD5432:
     sys.exit("bad_app_desc")
 ver = data[48:80].split(b"\x00", 1)[0].decode("utf-8", "replace")
 proj = data[80:112].split(b"\x00", 1)[0].decode("utf-8", "replace")
-print(f"0x{chip_id:04x}|{proj}|{ver}")
+btime = data[112:128].split(b"\x00", 1)[0].decode("utf-8", "replace")
+bdate = data[128:144].split(b"\x00", 1)[0].decode("utf-8", "replace")
+print(f"0x{chip_id:04x}|{proj}|{ver}|{bdate} {btime}")
 PY
 }
 
@@ -192,12 +194,14 @@ build_firmware_from_git() {
 
     local repo_url="https://github.com/${repo_slug}.git"
     local src_dir="${FIRMWARE_ROOT}/${repo_slug##*/}"
+    local prev_head=""
 
     if [[ ! -d "${src_dir}/.git" ]]; then
         log "[IDF] Первичное клонирование ${repo_url} (ветка ${branch}) -> ${src_dir}..."
         rm -rf "${src_dir}"
         git clone --branch "${branch}" "${repo_url}" "${src_dir}"
     else
+        prev_head="$(git -C "${src_dir}" rev-parse HEAD 2>/dev/null || true)"
         if ! git -C "${src_dir}" fetch --quiet origin "${branch}"; then
             log "[IDF][WARN] Не удалось выполнить git fetch ${repo_slug} (${branch}) — пропуск."
             return 0
@@ -209,15 +213,15 @@ build_firmware_from_git() {
     staged_sha="$(jq -r --arg k "${comp_key}" '.[$k].commit // empty' "${VERSIONS_JSON}")"
 
     if [[ "${remote_sha}" == "${staged_sha}" && -s "${OTA_DIR}/${target_bin}" ]]; then
-        log "[IDF] ${repo_slug} (${branch}@${remote_sha:0:7}): бинарник ${target_bin} уже собран и актуален."
+        log "[IDF] ${repo_slug} (${branch}@${remote_sha:0:7}): бинарник ${target_bin} актуален."
         return 0
     fi
 
     log "[IDF] Сборка ${repo_slug} (${branch}@${remote_sha:0:7}, target=${idf_target}) -> ${target_bin}..."
-    if [[ -n "${staged_sha}" ]] && git -C "${src_dir}" cat-file -e "${staged_sha}^{commit}" 2>/dev/null; then
-        if git -C "${src_dir}" diff --name-only "${staged_sha}" "${remote_sha}" | grep -qE '^(sdkconfig\.defaults|partitions\.csv|idf_component\.yml|main/idf_component\.yml)'; then
-            log "[IDF] Изменился sdkconfig.defaults / partitions.csv — пересоздание sdkconfig..."
-            rm -f "${src_dir}/sdkconfig" "${src_dir}/sdkconfig.old"
+    if [[ -n "${prev_head}" && "${prev_head}" != "${remote_sha}" ]] && git -C "${src_dir}" cat-file -e "${prev_head}^{commit}" 2>/dev/null; then
+        if git -C "${src_dir}" diff --name-only "${prev_head}" "${remote_sha}" | grep -qE '^(sdkconfig\.defaults|partitions\.csv|dependencies\.lock|idf_component\.yml|main/idf_component\.yml)'; then
+            log "[IDF] Изменились параметры конфигурации / зависимости — пересборка sdkconfig и managed_components..."
+            rm -rf "${src_dir}/sdkconfig" "${src_dir}/sdkconfig.old" "${src_dir}/managed_components" "${src_dir}/build"
         fi
     fi
     git -C "${src_dir}" checkout -f -B "${branch}" "origin/${branch}"
@@ -249,12 +253,12 @@ build_firmware_from_git() {
         return 1
     fi
 
-    local hdr_info chip_hex proj_name app_ver fsize actual_sha
+    local hdr_info chip_hex proj_name app_ver build_dt fsize actual_sha
     if ! hdr_info="$(parse_esp_app_header "${built_bin}")"; then
         log "[IDF][ERROR] Некорректный заголовок ESP-IDF у ${built_bin}!"
         return 1
     fi
-    IFS='|' read -r chip_hex proj_name app_ver <<< "${hdr_info}"
+    IFS='|' read -r chip_hex proj_name app_ver build_dt <<< "${hdr_info}"
     fsize="$(stat -c '%s' "${built_bin}")"
     actual_sha="$(sha256sum "${built_bin}" | awk '{print tolower($1)}')"
 
@@ -277,6 +281,7 @@ build_firmware_from_git() {
        --arg chip "${chip_hex}" \
        --arg proj "${proj_name}" \
        --arg aver "${app_ver}" \
+       --arg bdt "${build_dt}" \
        --arg file "${target_bin}" \
        --arg hash "${actual_sha}" \
        --arg ts "$(date -Is)" \
@@ -290,6 +295,7 @@ build_firmware_from_git() {
            chip_id: $chip,
            project_name: $proj,
            app_version: $aver,
+           build_date: $bdt,
            file: $file,
            sha256: $hash,
            size_bytes: $sz,
@@ -298,14 +304,7 @@ build_firmware_from_git() {
     chmod 0644 "${tmp_ver}"
     mv -f "${tmp_ver}" "${VERSIONS_JSON}"
 
-    log "[IDF] ГОТОВО: ${OTA_DIR}/${target_bin} собран (проект=${proj_name}, версия=${app_ver}, chip=${chip_hex}, ${fsize} байт, SHA256=${actual_sha:0:12}...)."
-
-    if [[ "${AUTO_PUSH_OTA}" == "1" && -x "${REPO_DIR}/scripts/deploy_ota.sh" ]]; then
-        local ota_target="plc"
-        [[ "${comp_key}" == "hmi_esp32p4" ]] && ota_target="hmi"
-        log "[OTA] AUTO_PUSH_OTA=1: попытка безопасной отправки ${target_bin} на ${ota_target} (--if-idle)..."
-        "${REPO_DIR}/scripts/deploy_ota.sh" deploy "${ota_target}" --if-idle || true
-    fi
+    log "[IDF] ГОТОВО: ${OTA_DIR}/${target_bin} собран (проект=${proj_name}, версия=${app_ver}, сборка='${build_dt}', chip=${chip_hex}, ${fsize} байт)."
 }
 
 OVERALL_RC=0
@@ -314,6 +313,14 @@ update_server_repo || OVERALL_RC=1
 if [[ "${FIRMWARE_UPDATE_MODE}" == "build" ]]; then
     build_firmware_from_git "${PLC_GITHUB_REPO}" "${PLC_GIT_BRANCH}" "${PLC_IDF_TARGET}" "plc_esp32s3" "${PLC_TARGET_BIN}" || OVERALL_RC=1
     build_firmware_from_git "${HMI_GITHUB_REPO}" "${HMI_GIT_BRANCH}" "${HMI_IDF_TARGET}" "hmi_esp32p4" "${HMI_TARGET_BIN}" || OVERALL_RC=1
+fi
+
+# Автоматическая доставка собранных прошивок из main на контроллеры в сети
+# (выполняется на каждом цикле: если плата была выключена или ПЛК был занят работой насосов,
+#  обновление автоматически доставится сразу после выхода установки в IDLE / включения платы)
+if [[ "${AUTO_PUSH_OTA}" == "1" && -x "${REPO_DIR}/scripts/deploy_ota.sh" ]]; then
+    [[ -s "${OTA_DIR}/${PLC_TARGET_BIN}" ]] && "${REPO_DIR}/scripts/deploy_ota.sh" deploy plc --if-idle || true
+    [[ -s "${OTA_DIR}/${HMI_TARGET_BIN}" ]] && "${REPO_DIR}/scripts/deploy_ota.sh" deploy hmi --if-idle || true
 fi
 
 exit "${OVERALL_RC}"

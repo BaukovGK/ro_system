@@ -190,12 +190,11 @@ if [[ ! -f "${UPDATER_ENV}" ]]; then
 SERVER_GIT_BRANCH="main"
 FIRMWARE_UPDATE_MODE="build"
 BUILD_JOBS="4"
-# 0 = только компилировать .bin в /srv/ro_system/ota (отправка вручную: ro-ota deploy all)
-# 1 = после сборки автоматически отправлять по сети, если плата online и ПЛК в режиме ожидания (idle)
-AUTO_PUSH_OTA="0"
+# 1 = после сборки автоматически отправлять по сети, когда плата online и ПЛК в режиме ожидания (idle)
+AUTO_PUSH_OTA="1"
 
 PLC_GITHUB_REPO="BaukovGK/esp32s3_main_controller"
-PLC_GIT_BRANCH="dev"
+PLC_GIT_BRANCH="main"
 PLC_IDF_TARGET="esp32s3"
 PLC_TARGET_BIN="basic.bin"
 
