@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Автомат обновления программного стека RO_system через Git и GitHub Releases
+# Автомат обновления программного стека и сборки прошивок RO_system через Git
 # Запускается каждые 10 минут через systemd-таймер ro-git-updater.timer (юзер roSystem)
 #
-# Обновляет:
-#   1. Серверный стек Docker Compose, конфиги, скрипты, udev и утилиту RS-485
-#      из Git-репозитория https://github.com/BaukovGK/ro_system.git
-#   2. Бинарные OTA-прошивки ПЛК ESP32-S3 (basic.bin) и панели HMI ESP32-P4 (ro_hmi.bin)
-#      из GitHub Releases в /srv/ro_system/ota/ (БЕЗ автоматической перезагрузки плат!)
+# Выполняет:
+#   1. Обновление серверного стека Docker Compose, конфигов и RS-485 утилиты
+#      из https://github.com/BaukovGK/ro_system.git
+#   2. Клонирование / git pull и локальную компиляцию прошивок через ESP-IDF v5.4.4:
+#        - BaukovGK/esp32s3_main_controller -> esp32s3 -> /srv/ro_system/ota/basic.bin
+#        - BaukovGK/esp32p4_HMI_screen      -> esp32p4 -> /srv/ro_system/ota/ro_hmi.bin
+#   3. Валидацию заголовка esp_app_desc_t (magic 0xE9, chip_id, имя проекта, версия)
+#      и опциональную безопасную отправку по сети (при AUTO_PUSH_OTA=1, только когда ПЛК idle).
 # =============================================================================
 set -euo pipefail
 
 SRV_ROOT="${RO_SRV_ROOT:-/srv/ro_system}"
 REPO_DIR="${SRV_ROOT}/repo"
 SECRETS_DIR="${SRV_ROOT}/secrets"
+FIRMWARE_ROOT="${SRV_ROOT}/firmware"
+ESP_ACTIVATE="${SRV_ROOT}/esp/activate.sh"
 OTA_DIR="${SRV_ROOT}/ota"
 VENV_DIR="${SRV_ROOT}/venv"
 VERSIONS_JSON="${OTA_DIR}/versions.json"
@@ -32,10 +37,20 @@ if [[ -f "${UPDATER_ENV}" ]]; then
 fi
 
 SERVER_GIT_BRANCH="${SERVER_GIT_BRANCH:-main}"
+FIRMWARE_UPDATE_MODE="${FIRMWARE_UPDATE_MODE:-build}"
+BUILD_JOBS="${BUILD_JOBS:-4}"
+AUTO_PUSH_OTA="${AUTO_PUSH_OTA:-0}"
+
 PLC_GITHUB_REPO="${PLC_GITHUB_REPO:-BaukovGK/esp32s3_main_controller}"
+PLC_GIT_BRANCH="${PLC_GIT_BRANCH:-dev}"
+PLC_IDF_TARGET="${PLC_IDF_TARGET:-esp32s3}"
 PLC_TARGET_BIN="${PLC_TARGET_BIN:-basic.bin}"
+
 HMI_GITHUB_REPO="${HMI_GITHUB_REPO:-BaukovGK/esp32p4_HMI_screen}"
+HMI_GIT_BRANCH="${HMI_GIT_BRANCH:-main}"
+HMI_IDF_TARGET="${HMI_IDF_TARGET:-esp32p4}"
 HMI_TARGET_BIN="${HMI_TARGET_BIN:-ro_hmi.bin}"
+
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 
 log() {
@@ -58,7 +73,7 @@ update_server_repo() {
     fi
 
     if ! git fetch --quiet origin "${SERVER_GIT_BRANCH}"; then
-        log "[GIT][WARN] Не удалось выполнить git fetch origin ${SERVER_GIT_BRANCH} (нет сети?)."
+        log "[GIT][WARN] Не удалось выполнить git fetch origin ${SERVER_GIT_BRANCH}."
         return 0
     fi
 
@@ -77,13 +92,20 @@ update_server_repo() {
     echo "${changed}" | sed 's/^/  - /'
 
     if ! git merge --ff-only "origin/${SERVER_GIT_BRANCH}"; then
-        log "[GIT][ERROR] Не удалось выполнить fast-forward merge! Проверьте локальные изменения в ${REPO_DIR}."
+        log "[GIT][ERROR] Не удалось выполнить fast-forward merge в ${REPO_DIR}."
         return 1
     fi
 
     chmod +x "${REPO_DIR}/scripts/"*.sh "${REPO_DIR}/tools/"*.py 2>/dev/null || true
 
-    # Валидация docker-compose.yml перед применением изменений
+    if [[ -f "${REPO_DIR}/scripts/deploy_ota.sh" && ! -x /usr/local/bin/ro-ota ]]; then
+        sudo -n tee /usr/local/bin/ro-ota >/dev/null <<EOF
+#!/usr/bin/env bash
+exec "${REPO_DIR}/scripts/deploy_ota.sh" "\$@"
+EOF
+        sudo -n chmod 0755 /usr/local/bin/ro-ota
+    fi
+
     if ! RO_SECRETS_DIR="${SECRETS_DIR}" docker compose config -q; then
         log "[GIT][ERROR] Ошибка валидации docker-compose.yml! Откат на ${local_sha:0:7}..."
         git reset --hard "${local_sha}"
@@ -132,137 +154,163 @@ update_server_repo() {
 }
 
 # =============================================================================
-# ЧАСТЬ 2. Безопасная загрузка OTA-прошивок ESP32 из GitHub Releases
-# (только скачивание и проверка SHA-256 + magic byte 0xE9, без ребута плат!)
+# ЧАСТЬ 2. Автоматическое клонирование и компиляция прошивок ESP-IDF v5.4.4
 # =============================================================================
-sync_github_release_ota() {
-    local repo_slug="$1"
-    local comp_key="$2"
-    local target_bin="$3"
+parse_esp_app_header() {
+    local bin_file="$1"
+    python3 - "${bin_file}" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read(288)
+if len(data) < 288 or data[0] != 0xE9:
+    sys.exit("bad_magic")
+chip_id = struct.unpack_from("<H", data, 12)[0]
+app_magic = struct.unpack_from("<I", data, 32)[0]
+if app_magic != 0xABCD5432:
+    sys.exit("bad_app_desc")
+ver = data[48:80].split(b"\x00", 1)[0].decode("utf-8", "replace")
+proj = data[80:112].split(b"\x00", 1)[0].decode("utf-8", "replace")
+print(f"0x{chip_id:04x}|{proj}|{ver}")
+PY
+}
 
-    mkdir -p "${OTA_DIR}"
+build_firmware_from_git() {
+    local repo_slug="$1"
+    local branch="$2"
+    local idf_target="$3"
+    local comp_key="$4"
+    local target_bin="$5"
+
+    if [[ ! -f "${ESP_ACTIVATE}" ]]; then
+        log "[IDF][WARN] ESP-IDF ещё не установлен (${ESP_ACTIVATE} не найден) — пропуск сборки ${repo_slug}."
+        return 0
+    fi
+
+    mkdir -p "${FIRMWARE_ROOT}" "${OTA_DIR}"
     if [[ ! -f "${VERSIONS_JSON}" ]] || ! jq empty "${VERSIONS_JSON}" >/dev/null 2>&1; then
         echo '{}' > "${VERSIONS_JSON}"
     fi
 
-    local -a auth_args=()
-    if [[ -n "${GITHUB_TOKEN}" ]]; then
-        auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+    local repo_url="https://github.com/${repo_slug}.git"
+    local src_dir="${FIRMWARE_ROOT}/${repo_slug##*/}"
+
+    if [[ ! -d "${src_dir}/.git" ]]; then
+        log "[IDF] Первичное клонирование ${repo_url} (ветка ${branch}) -> ${src_dir}..."
+        rm -rf "${src_dir}"
+        git clone --branch "${branch}" "${repo_url}" "${src_dir}"
+    else
+        if ! git -C "${src_dir}" fetch --quiet origin "${branch}"; then
+            log "[IDF][WARN] Не удалось выполнить git fetch ${repo_slug} (${branch}) — пропуск."
+            return 0
+        fi
     fi
 
-    local tmp_api="/tmp/ro_gh_release_${comp_key}.json"
-    local http_code
-    http_code="$(curl -sS -L --connect-timeout 8 --max-time 25 \
-        -H "Accept: application/vnd.github+json" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        "${auth_args[@]}" \
-        -o "${tmp_api}" -w "%{http_code}" \
-        "https://api.github.com/repos/${repo_slug}/releases/latest" || echo "000")"
+    local remote_sha staged_sha
+    remote_sha="$(git -C "${src_dir}" rev-parse "origin/${branch}")"
+    staged_sha="$(jq -r --arg k "${comp_key}" '.[$k].commit // empty' "${VERSIONS_JSON}")"
 
-    if [[ "${http_code}" == "404" ]]; then
-        log "[OTA] ${repo_slug}: опубликованных GitHub Releases пока нет — пропуск."
-        rm -f "${tmp_api}"
+    if [[ "${remote_sha}" == "${staged_sha}" && -s "${OTA_DIR}/${target_bin}" ]]; then
+        log "[IDF] ${repo_slug} (${branch}@${remote_sha:0:7}): бинарник ${target_bin} уже собран и актуален."
         return 0
     fi
 
-    if [[ "${http_code}" != "200" ]]; then
-        log "[OTA][WARN] ${repo_slug}: GitHub API вернул HTTP ${http_code} — пропуск."
-        rm -f "${tmp_api}"
-        return 0
+    log "[IDF] Сборка ${repo_slug} (${branch}@${remote_sha:0:7}, target=${idf_target}) -> ${target_bin}..."
+    if [[ -n "${staged_sha}" ]] && git -C "${src_dir}" cat-file -e "${staged_sha}^{commit}" 2>/dev/null; then
+        if git -C "${src_dir}" diff --name-only "${staged_sha}" "${remote_sha}" | grep -qE '^(sdkconfig\.defaults|partitions\.csv|idf_component\.yml|main/idf_component\.yml)'; then
+            log "[IDF] Изменился sdkconfig.defaults / partitions.csv — пересоздание sdkconfig..."
+            rm -f "${src_dir}/sdkconfig" "${src_dir}/sdkconfig.old"
+        fi
     fi
+    git -C "${src_dir}" checkout -f -B "${branch}" "origin/${branch}"
+    git -C "${src_dir}" submodule update --init --recursive
 
-    local tag asset_json
-    tag="$(jq -r '.tag_name // empty' "${tmp_api}")"
-    asset_json="$(jq -c --arg t "${target_bin}" '
-        ([.assets[] | select(.name == $t)] | first) //
-        (if ([.assets[] | select(.name | endswith(".bin"))] | length) == 1
-         then ([.assets[] | select(.name | endswith(".bin"))] | first)
-         else null end)
-    ' "${tmp_api}")"
+    local build_log="${OTA_DIR}/build_${comp_key}.log"
+    (
+        set -euo pipefail
+        cd "${src_dir}"
+        # shellcheck disable=SC1090
+        source "${ESP_ACTIVATE}"
+        export CMAKE_BUILD_PARALLEL_LEVEL="${BUILD_JOBS}"
 
-    if [[ -z "${tag}" || "${asset_json}" == "null" || -z "${asset_json}" ]]; then
-        log "[OTA] ${repo_slug} (${tag:-no-tag}): бинарный ассет ${target_bin} в релизе не найден — пропуск."
-        rm -f "${tmp_api}"
-        return 0
-    fi
+        if [[ ! -d build || ! -f sdkconfig ]] || ! grep -q "CONFIG_IDF_TARGET=\"${idf_target}\"" sdkconfig 2>/dev/null; then
+            rm -rf build sdkconfig sdkconfig.old
+            nice -n 15 idf.py set-target "${idf_target}"
+        fi
 
-    local asset_id asset_name asset_url asset_digest sha_asset_url cur_id
-    asset_id="$(echo "${asset_json}" | jq -r '.id')"
-    asset_name="$(echo "${asset_json}" | jq -r '.name')"
-    asset_url="$(echo "${asset_json}" | jq -r '.browser_download_url')"
-    asset_digest="$(echo "${asset_json}" | jq -r '.digest // empty')"
-    sha_asset_url="$(jq -r --arg n "${asset_name}.sha256" '.assets[] | select(.name == $n) | .browser_download_url' "${tmp_api}" | head -n 1)"
-    rm -f "${tmp_api}"
+        nice -n 15 idf.py build
+    ) >"${build_log}" 2>&1 || {
+        log "[IDF][ERROR] Сборка ${repo_slug} завершилась с ошибкой! Последние строки (${build_log}):"
+        tail -n 25 "${build_log}" >&2 || true
+        return 1
+    }
 
-    cur_id="$(jq -r --arg k "${comp_key}" '.[$k].asset_id // empty' "${VERSIONS_JSON}")"
-    if [[ "${cur_id}" == "${asset_id}" && -s "${OTA_DIR}/${target_bin}" ]]; then
-        log "[OTA] ${repo_slug}: прошивка ${target_bin} актуальна (${tag}, asset_id=${asset_id})."
-        return 0
-    fi
-
-    log "[OTA] ${repo_slug}: скачивание нового релиза ${tag} (${asset_name} -> ${target_bin})..."
-    local tmp_bin="${OTA_DIR}/.tmp_${target_bin}"
-    rm -f "${tmp_bin}"
-
-    if ! curl -fsSL --connect-timeout 10 --max-time 180 "${auth_args[@]}" -o "${tmp_bin}" "${asset_url}"; then
-        log "[OTA][ERROR] Ошибка скачивания ${asset_url}"
-        rm -f "${tmp_bin}"
+    local built_bin="${src_dir}/build/${target_bin}"
+    if [[ ! -s "${built_bin}" ]]; then
+        log "[IDF][ERROR] Не найден выходной файл ${built_bin} после сборки!"
         return 1
     fi
 
-    local fsize magic actual_sha expected_sha=""
-    fsize="$(stat -c '%s' "${tmp_bin}")"
-    if [[ "${fsize}" -lt 65536 ]]; then
-        log "[OTA][ERROR] Файл ${asset_name} слишком мал (${fsize} байт < 64 КБ) — отклонён!"
-        rm -f "${tmp_bin}"
+    local hdr_info chip_hex proj_name app_ver fsize actual_sha
+    if ! hdr_info="$(parse_esp_app_header "${built_bin}")"; then
+        log "[IDF][ERROR] Некорректный заголовок ESP-IDF у ${built_bin}!"
         return 1
     fi
-
-    magic="$(od -An -tx1 -N1 "${tmp_bin}" | tr -d ' \n')"
-    if [[ "${magic}" != "e9" ]]; then
-        log "[OTA][ERROR] Некорректный заголовок образа ESP32 (magic=0x${magic}, ожидался 0xe9) — отклонён!"
-        rm -f "${tmp_bin}"
-        return 1
-    fi
-
-    actual_sha="$(sha256sum "${tmp_bin}" | awk '{print tolower($1)}')"
-    if [[ "${asset_digest}" == sha256:* ]]; then
-        expected_sha="$(echo "${asset_digest#sha256:}" | tr '[:upper:]' '[:lower:]')"
-    elif [[ -n "${sha_asset_url}" ]]; then
-        expected_sha="$(curl -fsSL --connect-timeout 8 --max-time 20 "${auth_args[@]}" "${sha_asset_url}" | awk 'NR==1{print tolower($1)}' || true)"
-    fi
-
-    if [[ -n "${expected_sha}" && "${actual_sha}" != "${expected_sha}" ]]; then
-        log "[OTA][ERROR] Несовпадение SHA-256 для ${asset_name}! Ожидался ${expected_sha}, получен ${actual_sha}."
-        rm -f "${tmp_bin}"
-        return 1
-    fi
+    IFS='|' read -r chip_hex proj_name app_ver <<< "${hdr_info}"
+    fsize="$(stat -c '%s' "${built_bin}")"
+    actual_sha="$(sha256sum "${built_bin}" | awk '{print tolower($1)}')"
 
     if [[ -f "${OTA_DIR}/${target_bin}" ]]; then
         cp -a "${OTA_DIR}/${target_bin}" "${OTA_DIR}/${target_bin}.prev"
     fi
 
+    local tmp_bin="${OTA_DIR}/.tmp_${target_bin}"
+    cp -f "${built_bin}" "${tmp_bin}"
     chmod 0644 "${tmp_bin}"
     mv -f "${tmp_bin}" "${OTA_DIR}/${target_bin}"
 
     local tmp_ver="${OTA_DIR}/.tmp_versions.json"
     jq --arg k "${comp_key}" \
        --arg repo "${repo_slug}" \
-       --arg tag "${tag}" \
-       --arg aid "${asset_id}" \
-       --arg aname "${asset_name}" \
+       --arg br "${branch}" \
+       --arg sha "${remote_sha}" \
+       --arg short "${remote_sha:0:7}" \
+       --arg target "${idf_target}" \
+       --arg chip "${chip_hex}" \
+       --arg proj "${proj_name}" \
+       --arg aver "${app_ver}" \
        --arg file "${target_bin}" \
-       --arg sha "${actual_sha}" \
+       --arg hash "${actual_sha}" \
        --arg ts "$(date -Is)" \
        --argjson sz "${fsize}" \
-       '.[$k] = {repo: $repo, tag: $tag, asset_id: $aid, source_asset: $aname, file: $file, sha256: $sha, size_bytes: $sz, staged_at: $ts}' \
-       "${VERSIONS_JSON}" > "${tmp_ver}"
+       '.[$k] = {
+           repo: $repo,
+           branch: $br,
+           commit: $sha,
+           commit_short: $short,
+           idf_target: $target,
+           chip_id: $chip,
+           project_name: $proj,
+           app_version: $aver,
+           file: $file,
+           sha256: $hash,
+           size_bytes: $sz,
+           staged_at: $ts
+       }' "${VERSIONS_JSON}" > "${tmp_ver}"
     chmod 0644 "${tmp_ver}"
     mv -f "${tmp_ver}" "${VERSIONS_JSON}"
 
-    log "[OTA] Готово: ${OTA_DIR}/${target_bin} обновлён до ${tag} (SHA256=${actual_sha:0:12}..., ${fsize} байт). Автоперезагрузка плат отключена."
+    log "[IDF] ГОТОВО: ${OTA_DIR}/${target_bin} собран (проект=${proj_name}, версия=${app_ver}, chip=${chip_hex}, ${fsize} байт, SHA256=${actual_sha:0:12}...)."
+
+    if [[ "${AUTO_PUSH_OTA}" == "1" && -x "${REPO_DIR}/scripts/deploy_ota.sh" ]]; then
+        local ota_target="plc"
+        [[ "${comp_key}" == "hmi_esp32p4" ]] && ota_target="hmi"
+        log "[OTA] AUTO_PUSH_OTA=1: попытка безопасной отправки ${target_bin} на ${ota_target} (--if-idle)..."
+        "${REPO_DIR}/scripts/deploy_ota.sh" deploy "${ota_target}" --if-idle || true
+    fi
 }
 
 update_server_repo
-sync_github_release_ota "${PLC_GITHUB_REPO}" "plc_esp32s3" "${PLC_TARGET_BIN}"
-sync_github_release_ota "${HMI_GITHUB_REPO}" "hmi_esp32p4" "${HMI_TARGET_BIN}"
+
+if [[ "${FIRMWARE_UPDATE_MODE}" == "build" ]]; then
+    build_firmware_from_git "${PLC_GITHUB_REPO}" "${PLC_GIT_BRANCH}" "${PLC_IDF_TARGET}" "plc_esp32s3" "${PLC_TARGET_BIN}"
+    build_firmware_from_git "${HMI_GITHUB_REPO}" "${HMI_GIT_BRANCH}" "${HMI_IDF_TARGET}" "hmi_esp32p4" "${HMI_TARGET_BIN}"
+fi

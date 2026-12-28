@@ -1,5 +1,5 @@
 [Unit]
-Description=RO_system Git Auto-Updater (Server Stack + RS-485 CLI + ESP32 OTA Staging)
+Description=RO_system Git Auto-Updater (Server Stack + ESP-IDF v5.4.4 Firmware Builder + OTA)
 After=network-online.target docker.service
 Wants=network-online.target
 
@@ -8,6 +8,9 @@ Type=oneshot
 User=roSystem
 Group=roSystem
 WorkingDirectory=/srv/ro_system/repo
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 ExecStart=/srv/ro_system/repo/scripts/ro_git_updater.sh
 StandardOutput=journal
 StandardError=journal

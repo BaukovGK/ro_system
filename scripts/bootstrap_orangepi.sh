@@ -128,6 +128,12 @@ exec "${VENV_DIR}/bin/python" "${REPO_DIR}/tools/ro_usb_rs485_cli.py" "\$@"
 EOF
 $SUDO chmod 0755 /usr/local/bin/ro-rs485
 
+$SUDO tee /usr/local/bin/ro-ota >/dev/null <<EOF
+#!/usr/bin/env bash
+exec "${REPO_DIR}/scripts/deploy_ota.sh" "\$@"
+EOF
+$SUDO chmod 0755 /usr/local/bin/ro-ota
+
 # 4. Учётные данные и секреты (вне Git)
 echo "[4/8] Подготовка учётных данных и секретов в ${SECRETS_DIR}..."
 gen_pass() {
@@ -180,13 +186,24 @@ write_stack_env
 
 if [[ ! -f "${UPDATER_ENV}" ]]; then
     $SUDO tee "${UPDATER_ENV}" >/dev/null <<'EOF'
-# Конфигурация автомата обновления ro_git_updater.sh
+# Конфигурация автомата обновления и сборки прошивок ro_git_updater.sh
 SERVER_GIT_BRANCH="main"
+FIRMWARE_UPDATE_MODE="build"
+BUILD_JOBS="4"
+# 0 = только компилировать .bin в /srv/ro_system/ota (отправка вручную: ro-ota deploy all)
+# 1 = после сборки автоматически отправлять по сети, если плата online и ПЛК в режиме ожидания (idle)
+AUTO_PUSH_OTA="0"
+
 PLC_GITHUB_REPO="BaukovGK/esp32s3_main_controller"
+PLC_GIT_BRANCH="dev"
+PLC_IDF_TARGET="esp32s3"
 PLC_TARGET_BIN="basic.bin"
+
 HMI_GITHUB_REPO="BaukovGK/esp32p4_HMI_screen"
+HMI_GIT_BRANCH="main"
+HMI_IDF_TARGET="esp32p4"
 HMI_TARGET_BIN="ro_hmi.bin"
-# Опционально (для приватных репозиториев или повышения лимита GitHub API):
+
 GITHUB_TOKEN=""
 EOF
     $SUDO chown "${APP_USER}:${APP_USER}" "${UPDATER_ENV}"
