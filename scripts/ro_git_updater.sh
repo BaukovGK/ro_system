@@ -91,8 +91,8 @@ update_server_repo() {
     fi
 
     if echo "${changed}" | grep -qx "mosquitto/config/acl.conf"; then
-        log "[GIT] Обновление Mosquitto ACL (${SECRETS_DIR}/acl.conf)..."
-        sudo -n install -m 0600 -o 1883 -g 1883 "${REPO_DIR}/mosquitto/config/acl.conf" "${SECRETS_DIR}/acl.conf"
+        log "[GIT] Обновление Mosquitto ACL (${SRV_ROOT}/mosquitto/auth/acl.conf)..."
+        sudo -n install -m 0600 -o 1883 -g 1883 "${REPO_DIR}/mosquitto/config/acl.conf" "${SRV_ROOT}/mosquitto/auth/acl.conf"
     fi
 
     if echo "${changed}" | grep -qx "udev/99-ro-rs485.rules"; then

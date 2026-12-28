@@ -67,6 +67,7 @@ echo "[1/8] Подготовка структуры каталогов в ${SRV_
 $SUDO mkdir -p \
     "${REPO_DIR}" \
     "${SECRETS_DIR}" \
+    "${SRV_ROOT}/mosquitto/auth" \
     "${SRV_ROOT}/mosquitto/data" \
     "${SRV_ROOT}/mosquitto/log" \
     "${SRV_ROOT}/influxdb/data" \
@@ -84,14 +85,13 @@ if [[ "${SRC_DIR}" != "${REPO_DIR}" ]]; then
     $SUDO cp -a "${SRC_DIR}/." "${REPO_DIR}/"
 fi
 
-$SUDO chown -R "${APP_USER}:${APP_USER}" "${REPO_DIR}" "${SRV_ROOT}/ota" "${SRV_ROOT}/backups"
-$SUDO chown "${APP_USER}:root" "${SECRETS_DIR}"
-$SUDO chmod 0755 "${SECRETS_DIR}"
+$SUDO chown -R "${APP_USER}:${APP_USER}" "${REPO_DIR}" "${SECRETS_DIR}" "${SRV_ROOT}/ota" "${SRV_ROOT}/backups"
+$SUDO chmod 0700 "${SECRETS_DIR}"
 $SUDO chmod +x "${REPO_DIR}/scripts/"*.sh "${REPO_DIR}/tools/"*.py
 
 # Права для контейнера eclipse-mosquitto:2.0 (UID:GID = 1883:1883)
 $SUDO chown -R 1883:1883 "${SRV_ROOT}/mosquitto"
-$SUDO chmod 0750 "${SRV_ROOT}/mosquitto/data" "${SRV_ROOT}/mosquitto/log"
+$SUDO chmod 0750 "${SRV_ROOT}/mosquitto/auth" "${SRV_ROOT}/mosquitto/data" "${SRV_ROOT}/mosquitto/log"
 
 # 2. mDNS (ro-server.local) и udev RS-485
 if [[ "${SKIP_AVAHI}" -eq 0 ]]; then
@@ -193,18 +193,19 @@ EOF
     $SUDO chmod 0600 "${UPDATER_ENV}"
 fi
 
-# 5. Пароли и ACL Mosquitto 2.0 (PBKDF2-SHA512) в /srv/ro_system/secrets
-echo "[5/8] Формирование файлов авторизации Mosquitto (secrets/passwd и secrets/acl.conf)..."
-$SUDO rm -f "${SECRETS_DIR}/passwd"
+# 5. Пароли и ACL Mosquitto 2.0 (PBKDF2-SHA512) в /srv/ro_system/mosquitto/auth
+echo "[5/8] Формирование файлов авторизации Mosquitto (mosquitto/auth/passwd и acl.conf)..."
+MOSQ_AUTH_DIR="${SRV_ROOT}/mosquitto/auth"
+$SUDO rm -f "${MOSQ_AUTH_DIR}/passwd"
 
-docker run --rm --user 0:0 -v "${SECRETS_DIR}:/mosquitto/secrets" eclipse-mosquitto:2.0 \
-    sh -c "mosquitto_passwd -c -b /mosquitto/secrets/passwd '${MQTT_PLC_USER}' '${MQTT_PLC_PASSWORD}' && \
-           mosquitto_passwd -b /mosquitto/secrets/passwd '${MQTT_HMI_USER}' '${MQTT_HMI_PASSWORD}' && \
-           mosquitto_passwd -b /mosquitto/secrets/passwd '${MQTT_TELEGRAF_USER}' '${MQTT_TELEGRAF_PASSWORD}' && \
-           mosquitto_passwd -b /mosquitto/secrets/passwd '${MQTT_HA_USER}' '${MQTT_HA_PASSWORD}' && \
-           chown 1883:1883 /mosquitto/secrets/passwd && chmod 0600 /mosquitto/secrets/passwd"
+docker run --rm --user 0:0 --entrypoint sh -v "${MOSQ_AUTH_DIR}:/etc/mosquitto_auth" eclipse-mosquitto:2.0 \
+    -c "mosquitto_passwd -c -b /etc/mosquitto_auth/passwd '${MQTT_PLC_USER}' '${MQTT_PLC_PASSWORD}' && \
+        mosquitto_passwd -b /etc/mosquitto_auth/passwd '${MQTT_HMI_USER}' '${MQTT_HMI_PASSWORD}' && \
+        mosquitto_passwd -b /etc/mosquitto_auth/passwd '${MQTT_TELEGRAF_USER}' '${MQTT_TELEGRAF_PASSWORD}' && \
+        mosquitto_passwd -b /etc/mosquitto_auth/passwd '${MQTT_HA_USER}' '${MQTT_HA_PASSWORD}' && \
+        chown 1883:1883 /etc/mosquitto_auth/passwd && chmod 0600 /etc/mosquitto_auth/passwd"
 
-$SUDO install -m 0600 -o 1883 -g 1883 "${REPO_DIR}/mosquitto/config/acl.conf" "${SECRETS_DIR}/acl.conf"
+$SUDO install -m 0600 -o 1883 -g 1883 "${REPO_DIR}/mosquitto/config/acl.conf" "${MOSQ_AUTH_DIR}/acl.conf"
 
 if [[ ! -f "${SRV_ROOT}/ota/versions.json" ]]; then
     echo '{}' | $SUDO -u "${APP_USER}" tee "${SRV_ROOT}/ota/versions.json" >/dev/null
