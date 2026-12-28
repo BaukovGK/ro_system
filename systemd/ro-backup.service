@@ -1,0 +1,12 @@
+[Unit]
+Description=RO_system Daily Backup (InfluxDB 2.7 + Mosquitto Retained DB)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/srv/ro_system/repo
+ExecStart=/srv/ro_system/repo/scripts/backup_ro_storage.sh
+StandardOutput=journal
+StandardError=journal

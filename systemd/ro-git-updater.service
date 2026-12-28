@@ -1,0 +1,13 @@
+[Unit]
+Description=RO_system Git Auto-Updater (Server Stack + RS-485 CLI + ESP32 OTA Staging)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=roSystem
+Group=roSystem
+WorkingDirectory=/srv/ro_system/repo
+ExecStart=/srv/ro_system/repo/scripts/ro_git_updater.sh
+StandardOutput=journal
+StandardError=journal

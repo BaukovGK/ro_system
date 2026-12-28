@@ -1,0 +1,8 @@
+.env
+*.env
+!.env.example
+mosquitto/config/passwd
+CREDENTIALS.*
+.DS_Store
+__pycache__/
+*.pyc
